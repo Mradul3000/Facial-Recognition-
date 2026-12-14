@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VisionClass – live action & emotion detection</title>
+<style>
+:root{--bd:#16231f;--pn:#1d2f29;--ln:#46665b;--ch:#eef3ea;--mu:#9fb5aa;--yl:#f4d35e;--gr:#7ee0a1;--rd:#ff8a7a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bd);color:var(--ch);font:15px/1.5 "Trebuchet MS",system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center;padding:14px 22px;border-bottom:2px dashed var(--ln)}
+h1{font:italic 700 26px Georgia,serif;margin:0}h1 small{font:14px "Trebuchet MS",sans-serif;color:var(--mu);margin-left:10px}
+h2{font:italic 700 17px Georgia,serif;margin:0 0 8px;color:var(--yl)}
+button{background:var(--yl);color:#1b2a27;border:0;padding:8px 14px;font:700 14px inherit;border-radius:3px;cursor:pointer}
+button.g{background:transparent;color:var(--ch);border:1.5px solid var(--ln)}button:focus-visible{outline:3px solid #fff}
+main{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(300px,1fr);gap:20px;padding:20px}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+.stage{position:relative;background:#000;border:2px solid var(--ln)}canvas{display:block;width:100%;height:auto}
+#msg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:30px;color:var(--mu);background:#0009}
+aside section{background:var(--pn);border-left:4px solid var(--yl);padding:12px 14px;margin-bottom:14px}
+.row{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px dotted var(--ln)}
+.bar{display:grid;grid-template-columns:92px 1fr 42px;gap:8px;align-items:center;margin:3px 0;font-size:13px}
+.bar i{display:block;height:10px;background:var(--c);width:0;transition:width .3s}
+.big{font:700 34px Georgia,serif}.k{display:flex;gap:18px}.k div{flex:1}.k span{color:var(--mu);font-size:12px;display:block}
+#log{max-height:200px;overflow:auto;font-size:13px}#log p{margin:2px 0}#log b{color:var(--yl)}
+body.pres aside .opt{display:none}body.pres main{grid-template-columns:1fr}
+</style></head><body>
+<header><h1>VisionClass<small>live actions, gestures &amp; emotions – runs 100% in your browser</small></h1>
+<div><button id="go">Start camera</button> <button class="g" id="snap">Snapshot</button> <button class="g" id="csv">Export CSV</button> <button class="g" id="rst">Reset</button> <button class="g" id="pres">Presentation mode</button></div></header>
+<main>
+<div class="stage"><canvas id="c" width="1280" height="720"></canvas><video id="v" playsinline muted hidden></video>
+<div id="msg"><div><p style="font:italic 24px Georgia">Press “Start camera”</p><p id="st">Allow camera access when the browser asks. Nothing is uploaded; video stays on this device.</p></div></div></div>
+<aside>
+<section><h2>Class right now</h2><div class="k"><div><b class="big" id="n">0</b><span>people seen</span></div><div><b class="big" id="hr">0</b><span>hands raised (total)</span></div><div><b class="big" id="en">–</b><span>attention score</span></div></div></section>
+<section><h2>Each person</h2><div id="ppl"><span style="color:var(--mu)">Nobody detected yet</span></div></section>
+<section><h2>Mood of the room (share of time)</h2><div id="mood"></div></section>
+<section class="opt"><h2>Event log</h2><div id="log"></div></section>
+<section class="opt" style="font-size:13px;color:var(--mu)">Emotions are estimated from facial muscle movement (52 blendshape scores) – an estimate of expression, not a reading of true feelings. Keep your face well lit and facing the camera.</section>
+</aside></main>
+<script type="module">
+import {FaceLandmarker,PoseLandmarker,GestureRecognizer,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+const $=i=>document.getElementById(i),V=$('v'),C=$('c'),X=C.getContext('2d');
+const EM={happy:['😊','#7ee0a1'],sad:['😢','#7fb8ff'],angry:['😠','#ff8a7a'],surprised:['😮','#f4d35e'],disgust:['🤢','#c5e063'],drowsy:['😴','#c4a3ff'],neutral:['😐','#b7c4bd']};
+const GE={Thumb_Up:'👍 Agree',Thumb_Down:'👎 Disagree',Open_Palm:'✋ Open palm',Closed_Fist:'✊ Fist',Pointing_Up:'☝️ Question',Victory:'✌️ Peace',ILoveYou:'🤟 Love'};
+let face,pose,gest,run=false,last=-1,pts=0,S,sm=[],wv={},prev={},gcool={},lastUI=0,live=[];
+const reset=()=>{S={sec:Object.fromEntries(Object.keys(EM).map(k=>[k,0])),raised:0,rows:[],eng:[],max:0};$('log').innerHTML='';$('hr').textContent=0};reset();
+const t=()=>new Date().toLocaleTimeString();
+function log(m,csvType='event'){S.rows.push([t(),csvType,m]);const p=document.createElement('p');p.innerHTML=`<b>${t()}</b> ${m}`;$('log').prepend(p)}
+const avg=(b,...n)=>n.reduce((a,k)=>a+(b[k]||0),0)/n.length;
+function emotion(b,i){
+ const r={happy:avg(b,'mouthSmileLeft','mouthSmileRight')*1.5+avg(b,'cheekSquintLeft','cheekSquintRight')*.3,
+ sad:avg(b,'mouthFrownLeft','mouthFrownRight')*1.4+b.browInnerUp*.7+avg(b,'mouthLowerDownLeft','mouthLowerDownRight')*-.2,
+ angry:avg(b,'browDownLeft','browDownRight')*1.1+avg(b,'noseSneerLeft','noseSneerRight')*.5+avg(b,'mouthPressLeft','mouthPressRight')*.6,
+ surprised:b.jawOpen*.7+avg(b,'eyeWideLeft','eyeWideRight')*.9+b.browInnerUp*.5+avg(b,'browOuterUpLeft','browOuterUpRight')*.5,
+ disgust:avg(b,'noseSneerLeft','noseSneerRight')*1.5+b.mouthUpperUpLeft*.3,
+ drowsy:avg(b,'eyeBlinkLeft','eyeBlinkRight')>.5?avg(b,'eyeBlinkLeft','eyeBlinkRight')*.9:0,neutral:.28};
+ sm[i]=sm[i]||r;for(const k in r)sm[i][k]+=(r[k]-sm[i][k])*.25;
+ const e=Object.entries(sm[i]).sort((a,b)=>b[1]-a[1])[0];return {name:e[0],score:Math.min(1,e[1])}}
+function actions(L,id,W,H){
+ const n=L[0],ls=L[11],rs=L[12],sw=Math.abs(ls.x-rs.x)*W||60,o={tags:[],raised:false};
+ const mid=(ls.x+rs.x)/2,ok=w=>w.visibility>.4;let up=0,hi=0;
+ [['L',L[15],ls],['R',L[16],rs]].forEach(([s,w,sh])=>{
+  const key=id+s;wv[key]=(wv[key]||[]).concat(w.x*W).slice(-18);
+  if(ok(w)&&(sh.y-w.y)*H>.15*sw){up++;if(w.y<n.y)hi++;
+   const h=wv[key];if(h.length>12&&Math.max(...h)-Math.min(...h)>.6*sw)o.wave=true}});
+ o.raised=up>0;
+ if(o.wave)o.tags.push('👋 Waving');else if(up==2)o.tags.push('🙌 Both hands up');else if(up)o.tags.push(hi?'🙋 Hand raised high':'🙋 Hand raised');
+ const sy=(ls.y+rs.y)/2,chest=y=>y>sy&&y<sy+1.6*sw/H;
+ if(!up&&ok(L[15])&&ok(L[16])&&L[15].x<mid&&L[16].x>mid&&chest(L[15].y)&&chest(L[16].y))o.tags.push('🙅 Arms crossed');
+ if(Math.abs(n.x-mid)*W/sw>.38)o.tags.push('👀 Looking away');
+ const tilt=Math.atan2((ls.y-rs.y)*H,(ls.x-rs.x)*W)*57.3;if(Math.abs(Math.abs(tilt)-0)>14&&Math.abs(tilt)<166)o.tags.push('↗ Leaning');
+ if(!up&&ok(L[15])&&ok(L[16])&&L[15].y>sy&&L[16].y>sy&&!o.tags.length)o.tags.push('🧍 Hands down');
+ if(!o.tags.length)o.tags.push('🧍 Neutral posture');
+ o.away=o.tags.some(x=>x.includes('away'));return o}
+function chip(txt,x,y,c){X.font='700 20px "Trebuchet MS",sans-serif';const w=X.measureText(txt).width+16;x=Math.max(4,Math.min(C.width-w-4,x-w/2));y=Math.max(30,y);
+ X.fillStyle='#000c';X.fillRect(x,y-24,w,32);X.strokeStyle=c;X.lineWidth=2;X.strokeRect(x,y-24,w,32);X.fillStyle='#fff';X.fillText(txt,x+8,y)}
+function frame(ts){
+ const W=C.width,H=C.height,dt=ts-pts;pts=ts;
+ X.save();X.scale(-1,1);X.drawImage(V,-W,0,W,H);X.restore();
+ const fr=face.detectForVideo(V,ts),po=pose.detectForVideo(V,ts),ge=gest.recognizeForVideo(V,ts);
+ const faces=fr.faceLandmarks.map((L,i)=>{const xs=L.map(p=>(1-p.x)*W),ys=L.map(p=>p.y*H);
+  const b={};fr.faceBlendshapes[i].categories.forEach(c=>b[c.categoryName]=c.score);
+  return {box:[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)],cx:(1-L[1].x)*W,cy:L[1].y*H,emo:emotion(b,i)}});
+ live=[];
+ po.landmarks.forEach((L,i)=>{
+  const a=actions(L,i,W,H),nx=(1-L[0].x)*W,ny=L[0].y*H;
+  let f=null,bd=1e9;faces.forEach(q=>{const d=Math.hypot(q.cx-nx,q.cy-ny);if(d<bd&&d<.2*W){bd=d;f=q}});
+  const P=l=>[(1-l.x)*W,l.y*H];
+  X.strokeStyle='#f4d35e';X.lineWidth=3;
+  [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24]].forEach(([p,q])=>{if(L[p].visibility>.4&&L[q].visibility>.4){X.beginPath();X.moveTo(...P(L[p]));X.lineTo(...P(L[q]));X.stroke()}});
+  [15,16].forEach(k=>{if(L[k].visibility>.4){const[p,q]=P(L[k]);X.fillStyle=a.raised?'#7ee0a1':'#f4d35e';X.beginPath();X.arc(p,q,a.raised?12:6,0,7);X.fill()}});
+  const top=f?f.box[1]-14:ny-50;chip(a.tags[0],f?(f.box[0]+f.box[2])/2:nx,top,a.raised?'#7ee0a1':a.away?'#ff8a7a':'#f4d35e');
+  const key='P'+i,pl=prev[key];
+  if(a.tags[0]!==pl){if(!a.tags[0].includes('Neutral')&&!a.tags[0].includes('down'))log(`Person ${i+1}: ${a.tags[0]}`,'action');
+   if(a.raised&&!(pl||'').includes('Hand raised')&&!(pl||'').includes('Both')&&!(pl||'').includes('Wav'))S.raised++;prev[key]=a.tags[0]}
+  const eng=(f?(a.away?15:50):10)+(f&&f.emo.name!='drowsy'?30:0)+(a.raised||(f&&['happy','surprised'].includes(f.emo.name))?20:0);
+  live.push({i,act:a.tags[0],emo:f&&f.emo,eng});S.eng.push(eng)});
+ faces.forEach(q=>{const [x0,y0,x1,y1]=q.box,[e,c]=EM[q.emo.name];X.strokeStyle=c;X.lineWidth=3;X.strokeRect(x0,y0,x1-x0,y1-y0);
+  chip(`${e} ${q.emo.name} ${Math.round(q.emo.score*100)}%`,(x0+x1)/2,y1+30,c);S.sec[q.emo.name]+=dt/1000});
+ ge.landmarks.forEach((L,j)=>{const g=ge.gestures[j]?.[0];if(!g||g.categoryName=='None'||g.score<.6)return;
+  chip(GE[g.categoryName],(1-L[0].x)*W,L[0].y*H+40,'#fff');
+  if(!gcool[g.categoryName]||ts-gcool[g.categoryName]>3000){log(`Gesture: ${GE[g.categoryName]}`,'gesture')}gcool[g.categoryName]=ts});
+ S.max=Math.max(S.max,po.landmarks.length);
+ if(ts-lastUI>300){lastUI=ts;ui()}}
+function ui(){
+ $('n').textContent=S.max;$('hr').textContent=S.raised;
+ const e=S.eng.slice(-90);$('en').textContent=e.length?Math.round(e.reduce((a,b)=>a+b)/e.length)+'%':'–';
+ $('ppl').innerHTML=live.map(p=>`<div class="row"><span>Person ${p.i+1}</span><span>${p.act}</span><span>${p.emo?EM[p.emo.name][0]+' '+p.emo.name:'face hidden'}</span></div>`).join('')||'<span style="color:var(--mu)">Nobody detected</span>';
+ const tot=Object.values(S.sec).reduce((a,b)=>a+b,0)||1;
+ $('mood').innerHTML=Object.entries(S.sec).map(([k,v])=>`<div class="bar"><span>${EM[k][0]} ${k}</span><i style="--c:${EM[k][1]};width:${v/tot*100}%"></i><span>${Math.round(v/tot*100)}%</span></div>`).join('')}
+function loop(){if(!run)return;if(V.currentTime!==last){last=V.currentTime;try{frame(performance.now())}catch(e){console.error(e)}}requestAnimationFrame(loop)}
+$('go').onclick=async()=>{
+ if(run){run=false;V.srcObject.getTracks().forEach(t=>t.stop());$('go').textContent='Start camera';$('msg').style.display='grid';return}
+ try{$('st').textContent='Loading AI models (about 20 MB, first time only)…';
+  if(!face){const fs=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"),G="https://storage.googleapis.com/mediapipe-models/";
+   const o=(p,d)=>({baseOptions:{modelAssetPath:G+p,delegate:d},runningMode:'VIDEO'});
+   const build=async d=>{face=await FaceLandmarker.createFromOptions(fs,{...o('face_landmarker/face_landmarker/float16/1/face_landmarker.task',d),numFaces:4,outputFaceBlendshapes:true});
+    pose=await PoseLandmarker.createFromOptions(fs,{...o('pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',d),numPoses:4});
+    gest=await GestureRecognizer.createFromOptions(fs,{...o('gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task',d),numHands:6})};
+   try{await build('GPU')}catch(e){await build('CPU')}}
+  V.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720},audio:false});await V.play();
+  C.width=V.videoWidth;C.height=V.videoHeight;$('msg').style.display='none';$('go').textContent='Stop camera';run=true;loop()
+ }catch(e){$('st').textContent='Could not start: '+(e.name=='NotAllowedError'?'camera permission was blocked. Allow it in the address bar and try again.':e.message+' – check your internet connection (models download from the web) and that no other app is using the camera.')}};
+const dl=(n,u)=>{const a=document.createElement('a');a.href=u;a.download=n;a.click()};
+$('snap').onclick=()=>dl('visionclass-snapshot.png',C.toDataURL());
+$('csv').onclick=()=>dl('visionclass-log.csv','data:text/csv;charset=utf-8,'+encodeURIComponent('time,type,detail\n'+S.rows.map(r=>r.map(x=>`"${x}"`).join(',')).join('\n')+'\n\nemotion,seconds\n'+Object.entries(S.sec).map(([k,v])=>k+','+v.toFixed(1)).join('\n')));
+$('rst').onclick=()=>{reset();ui()};
+$('pres').onclick=()=>{document.body.classList.toggle('pres');if(!document.fullscreenElement)document.documentElement.requestFullscreen?.();else document.exitFullscreen()};
+ui();
+</script></body></html>
